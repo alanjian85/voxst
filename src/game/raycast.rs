@@ -2,7 +2,7 @@ use super::{Block, Scene};
 use crate::core::{Attributes, Ray};
 use glam::{DVec3, IVec3};
 
-pub fn raycast(ray: Ray, scene: &Scene, mut range: (f64, f64)) -> Option<(Block, Attributes)> {
+pub fn raycast(ray: Ray, scene: &Scene, range: (f64, f64)) -> Option<(Block, Attributes)> {
     let aabb = scene.aabb();
     let start = aabb.intersect(ray, range)?.t;
     let min_p = aabb.min().as_ivec3();
@@ -46,5 +46,70 @@ pub fn raycast(ray: Ray, scene: &Scene, mut range: (f64, f64)) -> Option<(Block,
         {
             return None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{game::Camera, server::populate, world::TERRAINS};
+
+    fn scan(ray: Ray, scene: &Scene, mut range: (f64, f64)) -> Option<(Block, Attributes)> {
+        let mut nearest = None;
+        for blk in scene.blocks() {
+            if let Some(attrib) = blk.aabb().intersect(ray, range) {
+                range.1 = attrib.t;
+                nearest = Some((blk, attrib));
+            }
+        }
+        nearest
+    }
+
+    fn camera(pos: DVec3, yaw: f64, pitch: f64, width: usize, height: usize) -> Camera {
+        Camera {
+            pos,
+            yaw,
+            pitch,
+            width,
+            height,
+            aspect_ratio: 1.5,
+        }
+    }
+
+    fn compare(terrain: &str, script: &str) {
+        let mut scene = Scene::new();
+        populate(script, &mut scene).unwrap();
+        for pos in [
+            DVec3::new(0., 3., 5.),
+            DVec3::new(7.31, 13.7, -8.43),
+            DVec3::new(-40.2, 6.1, 30.9),
+        ] {
+            for (yaw, pitch) in [(0., 0.), (37., -20.), (143., 15.), (251., -89.)] {
+                let cam = camera(pos, yaw, pitch, 24, 12);
+                for far in [5.0, f64::INFINITY] {
+                    for (x, y) in (0..24).flat_map(|x| (0..12).map(move |y| (x, y))) {
+                        let ray = cam.ray(x, y);
+                        let hit = raycast(ray, &scene, (0.01, far)).map(|h| h.1.t);
+                        let expected = scan(ray, &scene, (0.01, far)).map(|h| h.1.t);
+                        assert!(
+                            match (hit, expected) {
+                                (Some(a), Some(b)) => (a - b).abs() < 1e-9,
+                                (a, b) => a.is_none() && b.is_none(),
+                            },
+                            "{terrain} {pos} {yaw} {pitch} {x},{y}: {hit:?} {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn traversal_matches_full_scan() {
+        std::thread::scope(|s| {
+            for &(terrain, script) in TERRAINS {
+                s.spawn(move || compare(terrain, script));
+            }
+        });
     }
 }

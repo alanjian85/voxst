@@ -8,9 +8,11 @@ use std::{
     time::Duration,
 };
 
+pub const DEFAULT_PORT: u16 = 46000;
+
 pub enum NetMsg {
     Welcome(u32, u16),
-    Join(u32, String),
+    Join(u32, String, usize),
     Set(IVec3, usize),
     Pos(u32, DVec3, f64, f64),
     Leave(u32),
@@ -20,15 +22,13 @@ pub enum NetMsg {
 
 struct ServerGuard {
     child: Child,
+    shared: bool,
 }
 
 impl ServerGuard {
-    fn spawn(listen_ip: &str, port: u16, world: &str) -> io::Result<Self> {
-        let server_bin = std::env::current_exe()?
-            .parent()
-            .map(|p| p.join("server"))
-            .unwrap_or_else(|| "server".into());
-        let child = Command::new(server_bin)
+    fn spawn(listen_ip: &str, port: u16, world: &str) -> io::Result<(Self, TcpStream)> {
+        let child = Command::new(std::env::current_exe()?)
+            .arg("--server-mode")
             .args([
                 "--listen",
                 listen_ip,
@@ -37,10 +37,34 @@ impl ServerGuard {
                 "--world",
                 world,
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self { child })
+        let mut guard = Self {
+            child,
+            shared: listen_ip != "127.0.0.1" && listen_ip != "localhost",
+        };
+        let stdout = guard.child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = tx.send(BufReader::new(stdout).lines().next());
+        });
+        let ready = rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| io::Error::other("Server startup timed out"))?
+            .ok_or_else(|| io::Error::other("Cannot open world. Check save, lock or port."))??;
+        let bound: u16 = ready
+            .parse()
+            .map_err(|_| io::Error::other("Invalid server port"))?;
+        let stream = TcpStream::connect((
+            if listen_ip == "0.0.0.0" {
+                "127.0.0.1"
+            } else {
+                listen_ip
+            },
+            bound,
+        ))?;
+        Ok((guard, stream))
     }
 }
 
@@ -51,22 +75,8 @@ impl Drop for ServerGuard {
     }
 }
 
-fn connect_with_retry(addr: &str, max_attempts: u32) -> io::Result<TcpStream> {
-    let mut last_err = None;
-    for _ in 0..max_attempts {
-        match TcpStream::connect(addr) {
-            Ok(s) => return Ok(s),
-            Err(e) => {
-                last_err = Some(e);
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
-    }
-    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "connect failed")))
-}
-
 fn spawn_reader(stream: TcpStream) -> Receiver<NetMsg> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(8192);
     thread::spawn(move || {
         let reader = BufReader::new(stream);
         for line in reader.lines() {
@@ -87,7 +97,17 @@ fn spawn_reader(stream: TcpStream) -> Receiver<NetMsg> {
                 Some("JOIN") => {
                     if let (Some(Ok(id)), Some(player_name)) =
                         (parts.next().map(str::parse), parts.next())
-                        && tx.send(NetMsg::Join(id, player_name.to_string())).is_err()
+                        && tx
+                            .send(NetMsg::Join(
+                                id,
+                                crate::profile::display_name(player_name),
+                                parts
+                                    .next()
+                                    .and_then(|s| s.parse().ok())
+                                    .filter(|&i| (1..=8).contains(&i))
+                                    .unwrap_or(id as usize % 8 + 1),
+                            ))
+                            .is_err()
                     {
                         return;
                     }
@@ -136,7 +156,10 @@ fn spawn_reader(stream: TcpStream) -> Receiver<NetMsg> {
                     if let Some((_, rest)) = line.split_once(' ')
                         && let Some((name, msg)) = rest.split_once(' ')
                         && tx
-                            .send(NetMsg::Chat(name.to_string(), msg.to_string()))
+                            .send(NetMsg::Chat(
+                                crate::profile::display_name(name),
+                                msg.to_string(),
+                            ))
                             .is_err()
                     {
                         return;
@@ -158,21 +181,25 @@ pub struct NetClient {
     my_id: Option<u32>,
     udp_connected: bool,
     seq: u32,
-    _server_guard: Option<ServerGuard>,
+    server_guard: Option<ServerGuard>,
+}
+
+impl Drop for NetClient {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 impl NetClient {
     pub fn connect(
         server_ip: &str,
         port: u16,
-        name: &str,
+        profile: &crate::profile::Profile,
         listen_ip: Option<&str>,
         world: &str,
     ) -> io::Result<Self> {
-        let (target_ip, server_guard, mut stream) = if let Some(listen) = listen_ip {
-            let guard = ServerGuard::spawn(listen, port, world)?;
-            let connect_addr = format!("127.0.0.1:{}", port);
-            let s = connect_with_retry(&connect_addr, 20)?;
+        let (target_ip, server_guard, stream) = if let Some(listen) = listen_ip {
+            let (guard, s) = ServerGuard::spawn(listen, port, world)?;
             ("127.0.0.1".to_string(), Some(guard), s)
         } else {
             let addr = format!("{}:{}", server_ip, port);
@@ -180,8 +207,7 @@ impl NetClient {
                 match TcpStream::connect(&addr) {
                     Ok(s) => (None, s),
                     Err(_) => {
-                        let guard = ServerGuard::spawn("127.0.0.1", port, world)?;
-                        let s = connect_with_retry(&addr, 20)?;
+                        let (guard, s) = ServerGuard::spawn("127.0.0.1", port, world)?;
                         (Some(guard), s)
                     }
                 }
@@ -191,11 +217,41 @@ impl NetClient {
             (server_ip.to_string(), guard, s)
         };
 
-        writeln!(stream, "HELLO {}", name)?;
+        Self::start(target_ip, server_guard, stream, profile)
+    }
+
+    pub fn host(profile: &crate::profile::Profile, shared: bool, world: &str) -> io::Result<Self> {
+        let open = |ip, port| Self::connect("127.0.0.1", port, profile, Some(ip), world);
+        if !shared {
+            return open("127.0.0.1", 0);
+        }
+        if std::net::TcpListener::bind(("127.0.0.1", DEFAULT_PORT)).is_ok()
+            && let Ok(net) = open("0.0.0.0", DEFAULT_PORT)
+        {
+            return Ok(net);
+        }
+        open("0.0.0.0", 0)
+    }
+
+    pub fn join(
+        addr: std::net::SocketAddrV4,
+        profile: &crate::profile::Profile,
+    ) -> io::Result<Self> {
+        let stream = TcpStream::connect_timeout(&addr.into(), Duration::from_secs(3))?;
+        Self::start(addr.ip().to_string(), None, stream, profile)
+    }
+
+    fn start(
+        target_ip: String,
+        server_guard: Option<ServerGuard>,
+        mut stream: TcpStream,
+        profile: &crate::profile::Profile,
+    ) -> io::Result<Self> {
+        writeln!(stream, "HELLO {} {}", profile.name, profile.color)?;
         let udp = UdpSocket::bind("0.0.0.0:0")?;
         let rx = spawn_reader(stream.try_clone()?);
 
-        Ok(Self {
+        let mut client = Self {
             server_ip: target_ip,
             stream,
             udp,
@@ -203,8 +259,39 @@ impl NetClient {
             my_id: None,
             udp_connected: false,
             seq: 0,
-            _server_guard: server_guard,
-        })
+            server_guard,
+        };
+        match client.rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(NetMsg::Welcome(id, port)) => client.welcome(id, port),
+            _ => return Err(io::Error::other("No Voxst welcome. Check the IP and port.")),
+        }
+        Ok(client)
+    }
+
+    pub fn owns_server(&self) -> bool {
+        self.server_guard.is_some()
+    }
+
+    pub fn address_label(&self) -> String {
+        let Ok(peer) = self.stream.peer_addr() else {
+            return "Offline".into();
+        };
+        if let Some(guard) = &self.server_guard {
+            if !guard.shared {
+                return format!("Private {peer}  /  Enable Listen at title");
+            }
+            if peer.ip().is_loopback() {
+                let local = UdpSocket::bind("0.0.0.0:0").and_then(|s| {
+                    s.connect("192.0.2.1:9")?;
+                    s.local_addr()
+                });
+                return match local {
+                    Ok(addr) => format!("Join  {}:{}", addr.ip(), peer.port()),
+                    Err(_) => format!("LAN IP unavailable  /  port {}", peer.port()),
+                };
+            }
+        }
+        format!("Server  {peer}")
     }
 
     pub fn my_id(&self) -> Option<u32> {
@@ -213,6 +300,10 @@ impl NetClient {
 
     pub fn send_set(&mut self, pos: IVec3, blk: usize) -> bool {
         writeln!(self.stream, "SET {} {} {} {}", pos.x, pos.y, pos.z, blk).is_ok()
+    }
+
+    pub fn profile(&mut self, p: &crate::profile::Profile) -> io::Result<()> {
+        writeln!(self.stream, "PROFILE {} {}", p.name, p.color)
     }
 
     pub fn send_chat(&mut self, msg: &str) -> bool {
@@ -233,18 +324,18 @@ impl NetClient {
     }
 
     pub fn try_recv(&mut self) -> Result<NetMsg, TryRecvError> {
-        let msg = self.rx.try_recv()?;
-        if let NetMsg::Welcome(id, port) = msg {
-            self.my_id = Some(id);
-            let addr = self
-                .stream
-                .peer_addr()
-                .map(|peer| SocketAddr::new(peer.ip(), port));
-            self.udp_connected = match addr {
-                Ok(a) => self.udp.connect(a).is_ok(),
-                Err(_) => self.udp.connect((self.server_ip.as_str(), port)).is_ok(),
-            };
-        }
-        Ok(msg)
+        self.rx.try_recv()
+    }
+
+    fn welcome(&mut self, id: u32, port: u16) {
+        self.my_id = Some(id);
+        let addr = self
+            .stream
+            .peer_addr()
+            .map(|peer| SocketAddr::new(peer.ip(), port));
+        self.udp_connected = match addr {
+            Ok(a) => self.udp.connect(a).is_ok(),
+            Err(_) => self.udp.connect((self.server_ip.as_str(), port)).is_ok(),
+        };
     }
 }
