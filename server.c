@@ -29,6 +29,8 @@
 #define SZ 64
 #define MAX_PLAYERS 64
 #define PI 3.14159265358979323846
+#define PLAYER_RADIUS 0.30
+#define PLAYER_HEIGHT 1.60
 
 typedef struct {
     int fd, active, dead, move_mask, buf_len;
@@ -145,12 +147,30 @@ static FILE *load_world(const char *path) {
 #endif
 }
 
+static int in_world_box(double x, double y, double z) {
+    double min_x = x - PLAYER_RADIUS, max_x = x + PLAYER_RADIUS;
+    double min_y = y,                 max_y = y + PLAYER_HEIGHT;
+    double min_z = z - PLAYER_RADIUS, max_z = z + PLAYER_RADIUS;
+    return in_bounds((int)floor(min_x), (int)floor(min_y), (int)floor(min_z)) &&
+           in_bounds((int)floor(max_x), (int)floor(max_y), (int)floor(max_z));
+}
+
 static int is_blocked(double x, double y, double z) {
     if (!isfinite(x) || !isfinite(y) || !isfinite(z)) return 1;
-    int tx = (int)floor(x), ty = (int)floor(y), tz = (int)floor(z);
-    if (!in_bounds(tx, ty, tz) || !in_bounds(tx, ty - 1, tz)) return 1;
-    return world[tx - MIN_X][ty - MIN_Y][tz - MIN_Z] ||
-           world[tx - MIN_X][ty - 1 - MIN_Y][tz - MIN_Z];
+    if (!in_world_box(x, y, z)) return 1;
+
+    int x0 = (int)floor(x - PLAYER_RADIUS), x1 = (int)floor(x + PLAYER_RADIUS);
+    int y0 = (int)floor(y),                 y1 = (int)floor(y + PLAYER_HEIGHT);
+    int z0 = (int)floor(z - PLAYER_RADIUS), z1 = (int)floor(z + PLAYER_RADIUS);
+
+    for (int tx = x0; tx <= x1; tx++) {
+        for (int ty = y0; ty <= y1; ty++) {
+            for (int tz = z0; tz <= z1; tz++) {
+                if (world[tx - MIN_X][ty - MIN_Y][tz - MIN_Z]) return 1;
+            }
+        }
+    }
+    return 0;
 }
 
 static void step_move(Player *p) {
@@ -165,10 +185,9 @@ static void step_move(Player *p) {
     double dy = up * s;
     double dz = (-cos(yaw) * fwd - sin(yaw) * right) * s;
 
-    if (is_blocked(p->x, p->y, p->z)) { p->x += dx; p->y += dy; p->z += dz; return; }
-    if (!is_blocked(p->x + dx, p->y, p->z)) p->x += dx;
-    if (!is_blocked(p->x, p->y + dy, p->z)) p->y += dy;
-    if (!is_blocked(p->x, p->y, p->z + dz)) p->z += dz;
+    if (dx != 0.0 && !is_blocked(p->x + dx, p->y, p->z)) p->x += dx;
+    if (dy != 0.0 && !is_blocked(p->x, p->y + dy, p->z)) p->y += dy;
+    if (dz != 0.0 && !is_blocked(p->x, p->y, p->z + dz)) p->z += dz;
 }
 
 static void send_str(Player *p, const char *s) {

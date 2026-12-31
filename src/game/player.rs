@@ -17,6 +17,6 @@ impl Player {
     }
 
     pub fn aabb(&self) -> Aabb {
-        Aabb::new(self.pos, self.pos + DVec3::ONE)
+        Aabb::new(self.pos + DVec3::new(-0.4, 0.0, -0.4), self.pos + DVec3::new(0.4, 1.6, 0.4))
     }
 }
